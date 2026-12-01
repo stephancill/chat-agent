@@ -14,18 +14,14 @@ function timingSafeEqual(a: string, b: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/health") {
       return stub(env).fetch(new Request(new URL("/health", url), { method: "GET" }));
     }
-    // Web Push wake: the Apron server (or a relay in front of us) POSTs here
-    // when the bot is mentioned or replied to. The payload is not needed.
-    if (url.pathname.startsWith("/push/") && request.method === "POST") {
-      const secret = url.pathname.slice("/push/".length);
-      if (!env.PUSH_SECRET || !timingSafeEqual(secret, env.PUSH_SECRET)) return new Response("not found", { status: 404 });
-      ctx.waitUntil(stub(env).wake("push"));
-      return new Response(null, { status: 201 });
+    // Apron webhook calls and verifications (protocol §4.9.4); the Durable Object checks the signature.
+    if (url.pathname === "/apron" && request.method === "POST") {
+      return stub(env).webhook(request);
     }
     if (url.pathname.startsWith("/admin/")) {
       const auth = request.headers.get("authorization") ?? "";

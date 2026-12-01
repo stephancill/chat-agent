@@ -5,24 +5,32 @@ It searches the web, reads pages, and replies in a thread to your message, with
 sources. Runs on Cloudflare Workers: one Durable Object holds the bot's single
 WebSocket to the Apron server.
 
-## Sleeping when idle
+## Webhooks: no connection while idle
 
 Durable Objects only hibernate on WebSockets they *receive*; an outbound socket
-keeps the object awake and billed. So by default the bot sleeps:
+keeps the object awake and billed. So the bot uses Apron webhooks
+([protocol §4.9.4](https://github.com/shazow/apron/blob/main/PROTOCOL.md#494-webhook),
+v11) and holds no connection while idle:
 
-- **Wake** on the cron poll (every 2 minutes), on a Web Push POST to
-  `/push/<PUSH_SECRET>`, or on `POST /admin/wake`.
-- On waking it connects, catches up from its last log position (answering
-  mentions under 15 minutes old), and answers.
-- It stays connected for `IDLE_SECONDS` (default 180) after the last mention or
-  answer, so follow-ups are instant, then closes the socket and lets its alarm
-  lapse.
-- **Push** (optional): set `PUSH_ENDPOINT` to a Web Push endpoint on a host the
-  Apron server allows that forwards POSTs to `/push/<PUSH_SECRET>`. The bot
-  registers it on every connection (`push_register`, waking on mentions,
-  replies and private rooms) and never decrypts the payload. The server waits
-  30 seconds before pushing. Without push, answers take up to one poll interval.
-- `KEEPALIVE=true` keeps it connected all the time instead.
+- On each connection it registers `WEBHOOK_URL` (this Worker's `POST /apron`)
+  with `push_register` `{kind: "webhook", triggers: ["mentions", "replies"]}`,
+  and saves the `endpoint_id` and the server's `signature_keys`.
+- It answers the server's endpoint verification, and checks every call:
+  the `server` address, a `webhook-timestamp` within 5 minutes, and a
+  Standard Webhooks `v2a` (Ed25519) signature. Others get 401.
+- For each new message meant for it, the HTTP response carries frames the
+  server runs as the bot: 👀 and typing for a question, or the whole reply
+  for an owner command, a refusal, or the hourly limit. No model call is
+  needed for those.
+- Questions are answered after the response: the bot connects (one
+  connection, in the Durable Object), reads the room for context, posts the
+  answer, and disconnects after `IDLE_SECONDS` (30 by default) of quiet.
+- A call without `since`, or one past where the bot last read, makes it
+  catch up from `history`. A cron every 15 minutes does the same, as a
+  backup.
+- Without `WEBHOOK_URL`, the bot falls back to the cron poll alone and stays
+  connected for 180 seconds after activity. `KEEPALIVE=true` keeps it
+  connected all the time.
 
 ## Using it
 
@@ -55,7 +63,7 @@ With the `ADMIN_TOKEN` secret set, `Authorization: Bearer <ADMIN_TOKEN>`:
 
 - `GET /admin/status` — connection, allowlist, rooms, spend, recent log
 - `POST /admin/allow?user=<id>` / `POST /admin/deny?user=<id>` (`user=*` for everyone)
-- `POST /admin/wake` — connect now and stay for `IDLE_SECONDS`
+- `POST /admin/wake` — connect now (registers the webhook) and stay for `IDLE_SECONDS`
 - `POST /admin/pause` (kill switch) / `POST /admin/resume` (also clears a halt after a token problem)
 
 `GET /health` is public.
@@ -75,11 +83,10 @@ With the `ADMIN_TOKEN` secret set, `Authorization: Bearer <ADMIN_TOKEN>`:
 ## Configuration
 
 `wrangler.toml` vars: `APRON_URL` (default `wss://server.apron.chat/`), `MODEL`
-(default `anthropic/claude-sonnet-5.5` on OpenRouter), `OWNER_IDS`,
-`IDLE_SECONDS`, `KEEPALIVE` (all optional).
+(default `anthropic/claude-sonnet-5.5` on OpenRouter), `WEBHOOK_URL`, and the
+optional `OWNER_IDS`, `IDLE_SECONDS`, `KEEPALIVE`.
 
-Secrets: `APRON_TOKEN` (from `/invite-bot`), `OPENROUTER_API_KEY`, `ADMIN_TOKEN`,
-`PUSH_SECRET` and `PUSH_ENDPOINT` (with push; the endpoint is a secret because its forward ID is).
+Secrets: `APRON_TOKEN` (from `/invite-bot`), `OPENROUTER_API_KEY`, `ADMIN_TOKEN`.
 
 Web search uses OpenRouter's `openrouter:web_search` server tool; `fetch_url`
 runs in the Worker.

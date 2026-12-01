@@ -4,6 +4,7 @@ import { ask, withSources, type ContextLine } from "./llm";
 import { isAddressed, stripMention } from "./mentions";
 import { ERR, RequestError, type Frame, type Message, type User } from "./protocol";
 import { redact, redactDeep } from "./redact";
+import { challengeResponse, freshTimestamp, sameServer, verifySignature } from "./webhook";
 
 export interface Env {
   APRON_BOT: DurableObjectNamespace<ApronBot>;
@@ -14,9 +15,8 @@ export interface Env {
   MODEL?: string;
   OWNER_IDS?: string; // comma-separated; default: derived from bot_<owner>
   KEEPALIVE?: string; // "true": stay connected instead of sleeping when idle
-  IDLE_SECONDS?: string; // how long to stay connected after activity (default 180)
-  PUSH_ENDPOINT?: string; // Web Push endpoint that forwards to /push/<PUSH_SECRET>
-  PUSH_SECRET?: string; // secret path segment for /push/<PUSH_SECRET>
+  IDLE_SECONDS?: string; // how long to stay connected after activity (default 30 with a webhook, else 180)
+  WEBHOOK_URL?: string; // this Worker's public /apron URL; registered as the bot's webhook on each connection
 }
 
 const AGENT = "chat-agent/0.1";
@@ -43,8 +43,22 @@ interface Persisted {
   halted?: string | null;
   costUsd?: number;
   answered?: number;
-  pushKeys?: { p256dh: string; auth: string };
+  webhook?: {
+    url: string;
+    endpointId?: string;
+    state?: string;
+    reason?: string;
+  };
+  signatureKeys?: string[]; // server.push.webhook.signature_keys, newest first
+  keysRefreshedAt?: number;
 }
+
+type Job = { msg: Message; decided?: "ask" | "connected" };
+type Decision =
+  | { kind: "reply"; text: string; key: string }
+  | { kind: "ask" }
+  | { kind: "connected" } // needs the connection, such as join/leave
+  | { kind: "ignore" };
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 
@@ -59,7 +73,7 @@ export class ApronBot extends DurableObject<Env> {
   private attempts = 0;
   private historyLock: Promise<unknown> = Promise.resolve();
   private rooms = new Map<string, string | undefined>();
-  private jobs: Message[] = [];
+  private jobs: Job[] = [];
   private running = 0;
   private userHits = new Map<string, number[]>();
   private state: Persisted = {};
@@ -102,20 +116,20 @@ export class ApronBot extends DurableObject<Env> {
     return [this.env.APRON_TOKEN, this.env.OPENROUTER_API_KEY, this.env.ADMIN_TOKEN ?? ""];
   }
 
-  private owners(): Set<string> {
+  private owners(botId = this.me?.user_id): Set<string> {
     const ids = (this.env.OWNER_IDS ?? "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (ids.length === 0 && this.me?.user_id.startsWith("bot_")) ids.push(this.me.user_id.slice(4));
+    if (ids.length === 0 && botId?.startsWith("bot_")) ids.push(botId.slice(4));
     return new Set(ids);
   }
 
   // ---------- lifecycle ----------
   //
   // An outbound WebSocket keeps the Durable Object awake (and billed), so by
-  // default the bot sleeps: it connects when woken (cron poll, a push POST
-  // from the Apron server, an admin call), catches up from its checkpoint,
+  // default the bot sleeps: it connects when woken (a webhook call with work,
+  // the cron poll, an admin call), catches up from its checkpoint,
   // answers, stays connected while people are talking to it, then closes the
   // socket and lets its alarm lapse. KEEPALIVE=true keeps it connected.
 
@@ -125,7 +139,8 @@ export class ApronBot extends DurableObject<Env> {
 
   private idleMs(): number {
     const n = Number(this.env.IDLE_SECONDS);
-    return (Number.isFinite(n) && n >= 0 ? n : 180) * 1000;
+    const fallback = this.env.WEBHOOK_URL ? 30 : 180;
+    return (Number.isFinite(n) && n >= 0 && this.env.IDLE_SECONDS ? n : fallback) * 1000;
   }
 
   /** Stay connected at least `ms` from now. */
@@ -139,9 +154,9 @@ export class ApronBot extends DurableObject<Env> {
 
   /**
    * Wakes the bot. `poll` (cron) only catches up and goes back to sleep;
-   * `push` and `admin` also stay connected for a while for follow-ups.
+   * `webhook` and `admin` also stay connected for IDLE_SECONDS.
    */
-  async wake(reason: "poll" | "push" | "admin"): Promise<void> {
+  async wake(reason: "poll" | "webhook" | "admin"): Promise<void> {
     await this.loaded;
     if (this.state.paused || this.state.halted) return;
     if (reason !== "poll") {
@@ -149,9 +164,7 @@ export class ApronBot extends DurableObject<Env> {
       this.note(`woken (${reason})`);
     }
     if (this.ws && !this.connecting) {
-      // Already connected: a push means something new; catch up in case the
-      // live delivery raced the wake.
-      if (reason === "push") await this.catchUp().catch((e) => this.note(`catch-up failed: ${(e as Error).message}`));
+      // Already connected: nothing to do; a webhook call catches up itself when behind.
     } else if (!this.connecting) {
       try {
         await this.openSocket();
@@ -281,7 +294,7 @@ export class ApronBot extends DurableObject<Env> {
 
       const listing = await this.request("room_list", { filter: "joined" });
       for (const room of listing?.joined ?? []) this.rooms.set(room.room_id, room.title);
-      await this.registerPush();
+      await this.registerWebhook();
       await this.catchUp();
     } catch (e) {
       if (e instanceof RequestError && e.code === ERR.denied) await this.halt(`auth denied: ${e.message}`);
@@ -292,30 +305,22 @@ export class ApronBot extends DurableObject<Env> {
   }
 
   /**
-   * Registers a Web Push subscription whose endpoint wakes this Worker
-   * (PUSH_ENDPOINT, which must be on a push host the server allows). The
-   * payload is never decrypted: any POST just means "catch up". Registrations
-   * lapse after a week, so this runs on every connection.
+   * Registers this Worker's /apron URL as the bot's webhook (protocol §4.9.4).
+   * Registering again keeps the endpoint_id and returns the state, and a
+   * webhook that is verifying or failing gets a new verification. The
+   * endpoint_id is saved at once: the verification can arrive right after.
    */
-  private async registerPush(): Promise<void> {
-    const url = this.env.PUSH_ENDPOINT;
+  private async registerWebhook(): Promise<void> {
+    const url = this.env.WEBHOOK_URL;
     if (!url) return;
     try {
-      if (!this.state.pushKeys) {
-        const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
-        const raw = (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer;
-        this.state.pushKeys = { p256dh: b64url(new Uint8Array(raw)), auth: b64url(crypto.getRandomValues(new Uint8Array(16))) };
-        await this.save();
-      }
-      await this.request("push_register", {
-        kind: "webpush",
-        url,
-        keys: this.state.pushKeys,
-        push_id: "chat-agent",
-        wake: ["mentions", "replies", "private"],
-      });
+      const res = await this.request("push_register", { kind: "webhook", url, triggers: ["mentions", "replies"], mode: "full" });
+      const previous = this.state.webhook;
+      this.state.webhook = { url, endpointId: res?.endpoint_id ?? (previous?.url === url ? previous.endpointId : undefined), state: res?.state, reason: res?.reason };
+      await this.save();
+      if (res?.state !== "on") this.note(`webhook ${res?.state}${res?.reason ? `: ${res.reason}` : ""}`);
     } catch (e) {
-      this.note(`push_register failed: ${(e as Error).message}`);
+      this.note(`webhook registration failed: ${(e as Error).message}`);
     }
   }
 
@@ -429,6 +434,14 @@ export class ApronBot extends DurableObject<Env> {
       return; // a close follows if it is fatal
     }
     switch (frame.method) {
+      case "server": {
+        const keys = frame.params?.push?.webhook?.signature_keys;
+        if (Array.isArray(keys) && keys.every((k) => typeof k === "string")) {
+          this.state.signatureKeys = keys;
+          this.state.keysRefreshedAt = Date.now();
+        }
+        break;
+      }
       case "message":
         await this.onMessage(frame.params as Message, true);
         break;
@@ -503,7 +516,7 @@ export class ApronBot extends DurableObject<Env> {
       this.request("reactions", { message_id: msg.message_id, emojis: ["👀"] }).catch(() => {});
     }
     this.linger(this.idleMs());
-    this.jobs.push(msg);
+    this.jobs.push({ msg });
     this.drain();
 
     function save(self: ApronBot) {
@@ -512,16 +525,17 @@ export class ApronBot extends DurableObject<Env> {
     }
   }
 
-  private isAuthorized(userId: string): boolean {
-    return this.owners().has(userId) || !!this.state.everyone || (this.state.allow ?? []).includes(userId);
+  private isAuthorized(userId: string, botId = this.me?.user_id): boolean {
+    return this.owners(botId).has(userId) || !!this.state.everyone || (this.state.allow ?? []).includes(userId);
   }
 
   private drain(): void {
     while (this.running < MAX_CONCURRENT_JOBS && this.jobs.length) {
-      const msg = this.jobs.shift()!;
+      const job = this.jobs.shift()!;
+      const msg = job.msg;
       this.running++;
       this.ctx.waitUntil(
-        this.handle(msg)
+        this.handle(job)
           .catch((e) => this.note(`job ${msg.message_id} failed: ${(e as Error).stack ?? e}`))
           .finally(() => {
             this.running--;
@@ -534,15 +548,8 @@ export class ApronBot extends DurableObject<Env> {
   }
 
   private async reply(to: Message, text: string, key: string): Promise<void> {
-    let body = text.trim() || "(no answer)";
-    if (body.length > MAX_REPLY_CHARS) body = `${body.slice(0, MAX_REPLY_CHARS)}\n\n…(truncated)`;
-    const params = {
-      room_id: to.room_id,
-      reply_to: { message_id: to.message_id },
-      body: { text: body, format: "markdown" },
-    };
     // A deterministic id makes a retry of the same reply a no-op on the server.
-    const id = `${key}-${to.message_id}`;
+    const { id, params } = this.replyFrame(to, text, key) as { id: string; params: unknown };
     for (let i = 0; ; i++) {
       try {
         const res = await this.request("message", params, id);
@@ -559,30 +566,57 @@ export class ApronBot extends DurableObject<Env> {
     }
   }
 
-  private async handle(msg: Message): Promise<void> {
-    const me = this.me!;
+  /**
+   * The quick part of answering a message: an owner command, the allowlist,
+   * and the hourly quota. Needs no connection, so a webhook call can answer
+   * it in its response.
+   */
+  private async decide(msg: Message, botId: string): Promise<Decision> {
     const from = msg.from.user_id;
-    const owner = this.owners().has(from);
-    const text = stripMention(msg.body?.text ?? "", me.user_id);
-    const mentions = (msg.body?.mentions ?? []).filter((id) => id !== me.user_id);
+    const owner = this.owners(botId).has(from);
+    const text = stripMention(msg.body?.text ?? "", botId);
+    const mentions = (msg.body?.mentions ?? []).filter((id) => id !== botId);
 
     const command = parseCommand(text, mentions);
     if (command) {
-      if (owner) return this.reply(msg, await this.runCommand(command, msg), "cmd");
-      if (this.isAuthorized(from)) return this.reply(msg, "Only my owner can do that.", "cmd");
+      if (owner) {
+        if (command.kind === "join" || command.kind === "leave") return { kind: "connected" };
+        return { kind: "reply", text: await this.runCommand(command, msg), key: "cmd" };
+      }
+      if (this.isAuthorized(from, botId)) return { kind: "reply", text: "Only my owner can do that.", key: "cmd" };
     }
 
-    if (!this.isAuthorized(from)) {
+    if (!this.isAuthorized(from, botId)) {
       const last = this.state.denyNoticed?.[from] ?? 0;
-      if (Date.now() - last < DENY_NOTICE_EVERY_MS) return;
+      if (Date.now() - last < DENY_NOTICE_EVERY_MS) return { kind: "ignore" };
       this.state.denyNoticed = { ...(this.state.denyNoticed ?? {}), [from]: Date.now() };
       await this.save();
-      const ownerList = [...this.owners()].map((o) => `@${o}`).join(", ");
-      return this.reply(msg, `Sorry, I only answer people on my allowlist.${ownerList ? ` Ask ${ownerList} to add you.` : ""}`, "deny");
+      const ownerList = [...this.owners(botId)].map((o) => `@${o}`).join(", ");
+      return { kind: "reply", text: `Sorry, I only answer people on my allowlist.${ownerList ? ` Ask ${ownerList} to add you.` : ""}`, key: "deny" };
     }
 
     if (!owner && !this.takeQuota(from)) {
-      return this.reply(msg, "You've hit my hourly question limit; try again later.", "limit");
+      return { kind: "reply", text: "You've hit my hourly question limit; try again later.", key: "limit" };
+    }
+    return { kind: "ask" };
+  }
+
+  private async handle(job: Job): Promise<void> {
+    const msg = job.msg;
+    const me = this.me!;
+    const from = msg.from.user_id;
+    const text = stripMention(msg.body?.text ?? "", me.user_id);
+    let kind: Decision["kind"] = job.decided ?? "ask";
+    if (!job.decided) {
+      const decision = await this.decide(msg, me.user_id);
+      if (decision.kind === "reply") return this.reply(msg, decision.text, decision.key);
+      kind = decision.kind;
+    }
+    if (kind === "ignore") return;
+    if (kind === "connected") {
+      const command = parseCommand(text, (msg.body?.mentions ?? []).filter((id) => id !== me.user_id));
+      if (command) return this.reply(msg, await this.runCommand(command, msg), "cmd");
+      return;
     }
 
     const stopTyping = this.typing(msg.room_id);
@@ -690,6 +724,139 @@ export class ApronBot extends DurableObject<Env> {
     }
   }
 
+  // ---------- webhook ----------
+
+  /**
+   * A webhook call or verification from the Apron server (protocol §4.9.4,
+   * Standard Webhooks v2a). Verifications get the challenge answer. Calls are
+   * checked (server, timestamp, signature), then each new message meant for
+   * the bot is decided at once: the response carries 👀 and typing for a
+   * question, or the whole reply for a command, a refusal or the quota, and
+   * the model's answer is posted afterwards over the bot's one connection.
+   */
+  async webhook(request: Request): Promise<Response> {
+    await this.loaded;
+    const body = await request.text();
+    let frame: Frame;
+    try {
+      frame = JSON.parse(body);
+    } catch {
+      return new Response("bad request", { status: 400 });
+    }
+    const params = frame?.params ?? {};
+    if (frame?.method !== "webhook" || typeof params.server !== "string" || !sameServer(params.server, this.env.APRON_URL)) {
+      return new Response("unknown server", { status: 401 });
+    }
+    const endpointId = this.state.webhook?.endpointId;
+    const keys = this.state.signatureKeys ?? [];
+    const retryLater = () => new Response("not ready", { status: 503, headers: { "Retry-After": "5" } });
+
+    // Endpoint verification: answer with the newest key; the body is not a call.
+    const challenge = request.headers.get("webhook-challenge");
+    if (challenge !== null) {
+      if (!endpointId || !keys[0]) return retryLater();
+      const answer = await challengeResponse(keys[0], endpointId, challenge);
+      if (!answer) return retryLater();
+      this.note("webhook verification answered");
+      return new Response(null, { status: 204, headers: { "webhook-challenge-response": answer } });
+    }
+
+    const msgId = request.headers.get("webhook-id") ?? "";
+    const timestamp = request.headers.get("webhook-timestamp") ?? "";
+    const signature = request.headers.get("webhook-signature") ?? "";
+    if (!endpointId) return retryLater();
+    if (!freshTimestamp(timestamp) || !(await verifySignature(keys, endpointId, msgId, timestamp, body, signature))) {
+      // Maybe the server rotated its keys: refresh them from a `server` frame, at most once a minute.
+      if (Date.now() - (this.state.keysRefreshedAt ?? 0) > 60_000) {
+        this.state.keysRefreshedAt = Date.now();
+        this.ctx.waitUntil(this.wake("poll").catch(() => {}));
+      }
+      return new Response("bad signature", { status: 401 });
+    }
+    if (this.state.paused || this.state.halted) return new Response(null, { status: 204 });
+
+    if (Array.isArray(params.errors)) {
+      for (const e of params.errors.slice(0, 10)) this.note(`webhook response error ${e?.id ?? "(line)"}: ${e?.error?.message ?? "?"}`);
+      return new Response(null, { status: 204 });
+    }
+
+    const you: User | undefined = params.you;
+    if (!you?.user_id) return new Response(null, { status: 204 });
+    const botId = you.user_id;
+    if (!this.me) this.me = you;
+    for (const r of params.rooms ?? []) if (r?.room_id && (this.rooms.has(r.room_id) || r.title)) this.rooms.set(r.room_id, r.title);
+    for (const r of params.joined ?? []) if (r?.room_id) this.rooms.set(r.room_id, r.title);
+    for (const r of params.left ?? []) if (r?.room_id) this.rooms.delete(r.room_id);
+    const bots = new Set<string>((params.users ?? []).filter((u: User) => u?.roles?.includes("bot")).map((u: User) => u.user_id));
+    const triggers = new Map<string, string[]>((params.matches ?? []).map((m: any) => [m?.message_id, m?.triggers ?? []]));
+
+    // A gap since the last call (or no `since`): catch up from history over the connection.
+    const since: string | undefined = params.since;
+    const behind = !since || (this.state.checkpoint !== undefined && Number(since) > Number(this.state.checkpoint));
+
+    const out: Frame[] = [];
+    let queued = 0;
+    for (const msg of (params.messages ?? []) as Message[]) {
+      if (!msg?.message_id || msg.from?.user_id === botId) {
+        if (msg?.message_id) this.sent.add(msg.message_id);
+        continue;
+      }
+      if (msg.log_id && msg.log_id !== msg.message_id) continue; // an edit
+      const matched = triggers.get(msg.message_id) ?? [];
+      if (!matched.includes("mentions") && !matched.includes("replies")) continue;
+      if (bots.has(msg.from.user_id) && !this.isAuthorized(msg.from.user_id, botId)) continue; // no bot loops
+      if (this.handled.has(msg.message_id)) continue;
+      this.handled.add(msg.message_id);
+      if (Date.now() - Number(msg.message_id) > CATCHUP_MAX_AGE_MS) continue;
+
+      const decision = await this.decide(msg, botId);
+      if (decision.kind === "ignore") continue;
+      if (decision.kind === "reply") {
+        out.push(this.replyFrame(msg, decision.text, decision.key));
+        continue;
+      }
+      // A question (or a command that needs the connection): acknowledge now, answer after.
+      if (decision.kind === "ask" && (params.attempt ?? 1) === 1 && Date.now() - Number(msg.message_id) < 2 * 60_000) {
+        out.push({ method: "reactions", id: `r-${msg.message_id}`, params: { message_id: msg.message_id, emojis: ["👀"] } });
+        if (msg.room_id) out.push({ method: "activity", params: { room_id: msg.room_id, typing: 15 } });
+      }
+      if (this.jobs.length >= MAX_QUEUE) {
+        this.note(`queue full; dropping ${msg.message_id}`);
+        continue;
+      }
+      this.jobs.push({ msg, decided: decision.kind });
+      queued++;
+    }
+    if (params.last_log_id && !behind) this.advance(params.last_log_id);
+    await this.save();
+
+    if (queued || behind) {
+      this.linger(this.idleMs());
+      // Connect (or reuse the connection), catch up if behind, and run the queued answers.
+      this.ctx.waitUntil(
+        (async () => {
+          if (this.ws && !this.connecting && behind) await this.catchUp().catch((e) => this.note(`catch-up failed: ${(e as Error).message}`));
+          await this.wake("webhook");
+          // A wake that found a connection still opening returns at once: wait for it.
+          for (let i = 0; i < 40 && (this.connecting || !this.ws); i++) await sleep(250);
+          this.drain();
+        })().catch((e) => this.note(`webhook follow-up failed: ${(e as Error).message}`)),
+      );
+    }
+    const text = out.map((f) => JSON.stringify(redactDeep(f, this.secrets()))).join("\n");
+    return new Response(text || null, { status: text ? 200 : 202, headers: text ? { "content-type": "application/jsonl" } : {} });
+  }
+
+  private replyFrame(to: Message, text: string, key: string): Frame {
+    let body = text.trim() || "(no answer)";
+    if (body.length > MAX_REPLY_CHARS) body = `${body.slice(0, MAX_REPLY_CHARS)}\n\n…(truncated)`;
+    return {
+      method: "message",
+      id: `${key}-${to.message_id}`,
+      params: { room_id: to.room_id, reply_to: { message_id: to.message_id }, body: { text: body, format: "markdown" } },
+    };
+  }
+
   // ---------- HTTP (admin) ----------
 
   async fetch(request: Request): Promise<Response> {
@@ -707,7 +874,7 @@ export class ApronBot extends DurableObject<Env> {
           connected: !!this.ws,
           mode: this.keepAlive() ? "keepalive" : "sleep when idle",
           lingerUntil: this.lingerUntil > Date.now() ? new Date(this.lingerUntil).toISOString() : null,
-          push: this.env.PUSH_ENDPOINT ? "registered on each connection" : "off (set PUSH_ENDPOINT)",
+          webhook: this.state.webhook ?? (this.env.WEBHOOK_URL ? "not registered yet" : "off (set WEBHOOK_URL)"),
           me: this.me,
           owners: [...this.owners()],
           allow: this.state.allow ?? [],
@@ -757,12 +924,6 @@ export class ApronBot extends DurableObject<Env> {
 
 function who(u: User): string {
   return u.name && u.name !== u.user_id ? `${u.name} (@${u.user_id})` : `@${u.user_id}`;
-}
-
-function b64url(bytes: Uint8Array): string {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
 function clip(s: string, n: number): string {
