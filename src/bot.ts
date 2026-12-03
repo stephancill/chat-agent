@@ -129,7 +129,7 @@ export class ApronBot extends DurableObject<Env> {
   //
   // An outbound WebSocket keeps the Durable Object awake (and billed), so by
   // default the bot sleeps: it connects when woken (a webhook call with work,
-  // the cron poll, an admin call), catches up from its checkpoint,
+  // a signing-key refresh, an admin call), catches up from its checkpoint,
   // answers, stays connected while people are talking to it, then closes the
   // socket and lets its alarm lapse. KEEPALIVE=true keeps it connected.
 
@@ -153,13 +153,14 @@ export class ApronBot extends DurableObject<Env> {
   }
 
   /**
-   * Wakes the bot. `poll` (cron) only catches up and goes back to sleep;
+   * Wakes the bot. `refresh` (re-reading the server's signing keys) only
+   * connects, catches up and goes back to sleep;
    * `webhook` and `admin` also stay connected for IDLE_SECONDS.
    */
-  async wake(reason: "poll" | "webhook" | "admin"): Promise<void> {
+  async wake(reason: "refresh" | "webhook" | "admin"): Promise<void> {
     await this.loaded;
     if (this.state.paused || this.state.halted) return;
-    if (reason !== "poll") {
+    if (reason !== "refresh") {
       this.linger(this.idleMs());
       this.note(`woken (${reason})`);
     }
@@ -769,7 +770,7 @@ export class ApronBot extends DurableObject<Env> {
       // Maybe the server rotated its keys: refresh them from a `server` frame, at most once a minute.
       if (Date.now() - (this.state.keysRefreshedAt ?? 0) > 60_000) {
         this.state.keysRefreshedAt = Date.now();
-        this.ctx.waitUntil(this.wake("poll").catch(() => {}));
+        this.ctx.waitUntil(this.wake("refresh").catch(() => {}));
       }
       return new Response("bad signature", { status: 401 });
     }

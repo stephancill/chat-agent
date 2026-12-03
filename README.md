@@ -26,11 +26,10 @@ v11) and holds no connection while idle:
   connection, in the Durable Object), reads the room for context, posts the
   answer, and disconnects after `IDLE_SECONDS` (30 by default) of quiet.
 - A call without `since`, or one past where the bot last read, makes it
-  catch up from `history`. A cron every 15 minutes does the same, as a
-  backup.
-- Without `WEBHOOK_URL`, the bot falls back to the cron poll alone and stays
-  connected for 180 seconds after activity. `KEEPALIVE=true` keeps it
-  connected all the time.
+  catch up from `history`. There is no polling: a mention the server never
+  calls about is caught up on the next call.
+- Without `WEBHOOK_URL`, nothing wakes the bot but `POST /admin/wake`; set
+  `KEEPALIVE=true` instead to keep it connected all the time.
 
 ## Using it
 

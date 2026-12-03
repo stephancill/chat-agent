@@ -33,8 +33,4 @@ export default {
     return new Response("not found", { status: 404 });
   },
 
-  // Polls: connect, catch up from the checkpoint, answer, sleep again.
-  async scheduled(_event: ScheduledController, env: Env): Promise<void> {
-    await stub(env).wake("poll");
-  },
 } satisfies ExportedHandler<Env>;

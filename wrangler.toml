@@ -20,7 +20,7 @@ tag = "v1"
 new_sqlite_classes = ["ApronBot"]
 
 [triggers]
-crons = ["*/15 * * * *"] # a backup: webhook calls are the main wake-up
+crons = [] # no polling: webhook calls wake the bot
 
 [observability]
 enabled = true
